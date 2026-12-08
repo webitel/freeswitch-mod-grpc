@@ -2198,6 +2198,40 @@ namespace mod_grpc {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "AMD error code: %s\n", err);
     }
 
+    // ringback played to the caller while wbt_send_hook waits for the pushed device
+    struct push_wait_ringback_t {
+        switch_channel_t *peer;     // B-leg: ConfirmPush sets CF_SLA_INTERCEPT on it
+        switch_time_t deadline;     // end of the wait, microseconds
+    };
+
+    static switch_status_t push_wait_ringback_frame(switch_core_session_t *session, switch_frame_t *frame, void *user_data) {
+        auto wait = static_cast<push_wait_ringback_t *>(user_data);
+        if (switch_channel_test_flag(wait->peer, CF_SLA_INTERCEPT) || switch_channel_down(wait->peer) ||
+            switch_micro_time_now() >= wait->deadline) {
+            return SWITCH_STATUS_BREAK;
+        }
+        return SWITCH_STATUS_SUCCESS;
+    }
+
+    // Plays ringback to the caller (A-leg, its media is up) until the device confirms the push, the wait
+    // times out or a leg hangs up. The tone is the caller's "ringback" when it is a tone, else 425 Hz 1s/4s.
+    static void push_wait_play_ringback(switch_core_session_t *a_session, switch_channel_t *a_channel, push_wait_ringback_t *wait) {
+        const char *ringback = switch_channel_get_variable(a_channel, "ringback");
+        const char *tone = "%(1000,4000,425)";
+        if (!zstr(ringback) && !strncmp(ringback, "%(", 2)) {
+            tone = ringback;
+        }
+        const char *path = switch_core_session_sprintf(a_session, "tone_stream://%s;loops=-1", tone);
+
+        switch_input_args_t args = {0};
+        args.read_frame_callback = push_wait_ringback_frame;
+        args.user_data = wait;
+
+        switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(a_session), SWITCH_LOG_DEBUG,
+                          "play ringback %s while waiting for the device\n", path);
+        switch_ivr_play_file(a_session, nullptr, path, &args);
+    }
+
     SWITCH_STANDARD_APP(wbr_send_hook_function) {
         auto channel = switch_core_session_get_channel(session);
         auto dir = switch_channel_get_variable(channel, "sip_h_X-Webitel-Direction");
@@ -2239,21 +2273,38 @@ namespace mod_grpc {
         }
 
         if (send && wait_ms > 0) {
-            // execute_on_originate runs in the originating leg's thread before the B-leg is launched, so
-            // originate cannot signal ringing to the caller while we wait. Ring the caller ourselves,
-            // otherwise it hears silence until the device wakes up and registers. The caller also ends
-            // the wait: when it hangs up there is nobody left to connect.
+            // execute_on_originate runs in the originating (A) leg's thread before the B-leg is launched,
+            // so originate cannot ring the caller while we wait and the caller would hear silence until the
+            // device wakes up and registers. Ring the caller ourselves: in-band ringback when its media is
+            // already up (early media or answered), otherwise a 180. The caller also ends the wait: when
+            // it hangs up there is nobody left to connect.
             switch_core_session_t *a_session = nullptr;
             switch_channel_t *a_channel = nullptr;
             const char *a_uuid = switch_channel_get_variable(channel, "originating_leg_uuid");
-            if (!zstr(a_uuid) && (a_session = switch_core_session_locate(a_uuid))) {
-                a_channel = switch_core_session_get_channel(a_session);
-                switch_channel_ring_ready(a_channel);
+            if (!zstr(a_uuid)) {
+                a_session = switch_core_session_locate(a_uuid);
+                if (a_session) {
+                    a_channel = switch_core_session_get_channel(a_session);
+                }
             }
 
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "start wait callback %s [%u]\n",
                               uuid, wait_ms);
-            switch_channel_wait_for_flag(channel, CF_SLA_INTERCEPT, SWITCH_TRUE, wait_ms, a_channel);
+
+            push_wait_ringback_t wait = {channel, switch_micro_time_now() + (switch_time_t) wait_ms * 1000};
+            if (a_channel && switch_channel_media_ready(a_channel)) {
+                push_wait_play_ringback(a_session, a_channel, &wait);
+            } else if (a_channel) {
+                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                  "ring caller %s while waiting for the device\n", a_uuid);
+                switch_channel_ring_ready(a_channel);
+            }
+
+            // whatever is left of the wait (no caller media, or ringback could not be played)
+            switch_time_t left_ms = (wait.deadline - switch_micro_time_now()) / 1000;
+            if (left_ms > 0) {
+                switch_channel_wait_for_flag(channel, CF_SLA_INTERCEPT, SWITCH_TRUE, (uint32_t) left_ms, a_channel);
+            }
             switch_channel_clear_flag(channel, CF_SLA_INTERCEPT);
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "stop wait callback %s\n", uuid);
 
