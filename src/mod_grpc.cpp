@@ -2230,13 +2230,36 @@ namespace mod_grpc {
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
                           "stop push request %s [send count %d]\n", uuid, send);
 
-        if (send && server_->PushWaitCallback() > 0) {
-            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "start wait callback %s [%d]\n",
-                              uuid, server_->PushWaitCallback());
-            switch_channel_wait_for_flag(channel, CF_SLA_INTERCEPT, SWITCH_TRUE, server_->PushWaitCallback(), NULL);
-            //10s
+        // wbt_push_wait_ms overrides push_wait_callback for this leg: an IM contact registers only
+        // after the person accepts the call, which takes longer than an agent app wake-up
+        uint32_t wait_ms = server_->PushWaitCallback() > 0 ? (uint32_t) server_->PushWaitCallback() : 0;
+        const char *wait_var = switch_channel_get_variable(channel, "wbt_push_wait_ms");
+        if (!zstr(wait_var) && atoi(wait_var) > 0) {
+            wait_ms = (uint32_t) atoi(wait_var);
+        }
+
+        if (send && wait_ms > 0) {
+            // execute_on_originate runs in the originating leg's thread before the B-leg is launched, so
+            // originate cannot signal ringing to the caller while we wait. Ring the caller ourselves,
+            // otherwise it hears silence until the device wakes up and registers. The caller also ends
+            // the wait: when it hangs up there is nobody left to connect.
+            switch_core_session_t *a_session = nullptr;
+            switch_channel_t *a_channel = nullptr;
+            const char *a_uuid = switch_channel_get_variable(channel, "originating_leg_uuid");
+            if (!zstr(a_uuid) && (a_session = switch_core_session_locate(a_uuid))) {
+                a_channel = switch_core_session_get_channel(a_session);
+                switch_channel_ring_ready(a_channel);
+            }
+
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "start wait callback %s [%u]\n",
+                              uuid, wait_ms);
+            switch_channel_wait_for_flag(channel, CF_SLA_INTERCEPT, SWITCH_TRUE, wait_ms, a_channel);
             switch_channel_clear_flag(channel, CF_SLA_INTERCEPT);
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "stop wait callback %s\n", uuid);
+
+            if (a_session) {
+                switch_core_session_rwunlock(a_session);
+            }
         }
         delete pData;
     }
