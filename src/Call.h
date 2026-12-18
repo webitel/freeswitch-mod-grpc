@@ -10,6 +10,7 @@
 #include <iterator>
 #include <ctime>
 #include <iostream>
+#include <string>
 #include "utils.h"
 
 extern "C" {
@@ -642,6 +643,12 @@ public:
             if (switch_event_get_header(e, "variable_wbt_bt_queue_id") || switch_event_get_header(e, "variable_wbt_bt_agent_id")) {
                 addAttribute("is_consult_to_queue", true);
             }
+        }
+
+
+        auto correlationID = event_->getVar("variable_wbt_correlation_id");
+        if (!correlationID.empty()) {
+            addAttribute("correlation_id", correlationID);
         }
 
         if (event_->getVar("variable_wbt_record_screen") == "true") {
