@@ -645,10 +645,9 @@ public:
             }
         }
 
-
-        auto correlationID = event_->getVar("variable_wbt_correlation_id");
-        if (!correlationID.empty()) {
-            addAttribute("correlation_id", correlationID);
+        auto socketId = event_->getVar("variable_sip_h_X-Webitel-Sock-Id");
+        if (!socketId.empty()) {
+            addAttribute("sock_id", socketId);
         }
 
         if (event_->getVar("variable_wbt_record_screen") == "true") {
