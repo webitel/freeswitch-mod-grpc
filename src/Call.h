@@ -10,6 +10,7 @@
 #include <iterator>
 #include <ctime>
 #include <iostream>
+#include <string>
 #include "utils.h"
 
 extern "C" {
@@ -642,6 +643,11 @@ public:
             if (switch_event_get_header(e, "variable_wbt_bt_queue_id") || switch_event_get_header(e, "variable_wbt_bt_agent_id")) {
                 addAttribute("is_consult_to_queue", true);
             }
+        }
+
+        auto socketId = event_->getVar("variable_sip_h_X-Webitel-Sock-Id");
+        if (!socketId.empty()) {
+            addAttribute("sock_id", socketId);
         }
 
         if (event_->getVar("variable_wbt_record_screen") == "true") {
